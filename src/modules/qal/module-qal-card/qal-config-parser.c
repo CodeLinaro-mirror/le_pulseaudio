@@ -881,6 +881,30 @@ exit:
     return ret;
 }
 
+static int pa_pal_config_parse_async_start(pa_config_parser_state *state) {
+    pa_pal_config_data* config_data = state->userdata;
+    pa_pal_sink_config *sink = NULL;
+    int b;
+
+    pa_assert(config_data);
+    pa_assert(state);
+    pa_assert(state->rvalue);
+
+    if (!(sink = pa_pal_config_get_sink(config_data->sinks, state->section))) {
+        pa_log_error("%s: async-start is only valid in a [Sink ...] section, got %s", __func__, state->section);
+        return -1;
+    }
+
+    if ((b = pa_parse_boolean(state->rvalue)) < 0) {
+        pa_log_error("%s: invalid async-start value '%s' for sink %s", __func__, state->rvalue, sink->name);
+        return -1;
+    }
+
+    sink->async_start = b;
+    pa_log_debug("%s: async_start %d for sink %s", __func__, sink->async_start, sink->name);
+
+    return 0;
+}
 
 static void pa_pal_config_free_sink(pa_pal_sink_config *sink) {
     pa_assert(sink);
@@ -1609,6 +1633,7 @@ pa_pal_config_data* pa_pal_config_parse_new(char *dir, char *conf_file_name) {
 
         { "use-hw-volume",               pa_pal_config_parse_use_hw_volume,                       NULL, NULL },
         { "suspend-on-create",           pa_pal_config_parse_suspend_on_create,                   NULL, NULL },
+        { "async-start",                 pa_pal_config_parse_async_start,                         NULL, NULL },
 
         /* common between sink and source*/
         { "type",                        pa_pal_config_parse_type,                                NULL, NULL },
