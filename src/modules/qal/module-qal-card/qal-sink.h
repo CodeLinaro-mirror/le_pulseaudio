@@ -25,6 +25,7 @@
 #include <pulsecore/card.h>
 #include <pulsecore/core.h>
 #include <pulsecore/core-util.h>
+#include <pulsecore/memchunk.h>
 #include <pulsecore/mutex.h>
 #include <pulsecore/thread.h>
 
@@ -100,10 +101,28 @@ typedef struct {
     pal_audio_fmt_t pending_fmt;
     struct pal_channel_info pending_ch;
     size_t pending_buffer_size;
+    pa_sample_spec pending_sample_spec;
 
     /* IO-thread only: true once the PAL stream for io_gen has started. */
     bool ready;
     uint32_t io_gen;
+
+    pa_sample_spec worker_sample_spec;
+
+    bool async_write;
+    bool write_pending;
+    pa_memchunk write_chunk;
+    uint32_t write_gen;
+    bool ts_valid;
+    uint64_t ts_abs_qtimer;
+    uint64_t ts_session_time;
+    pa_usec_t ts_taken;
+
+    bool write_in_flight;
+    pa_usec_t write_backoff_until;
+    uint64_t io_latency_us;
+    bool io_ts_valid;
+    uint64_t io_ts_session_time;
 } pal_sink_data;
 
 typedef struct {
@@ -139,6 +158,7 @@ typedef enum {
     PA_QAL_SINK_MESSAGE_PREPARE_START,
     PA_QAL_SINK_MESSAGE_START_DONE,   /* worker -> IO thread */
     PA_QAL_SINK_MESSAGE_START_FAILED, /* worker -> main thread */
+    PA_QAL_SINK_MESSAGE_WRITE_DONE,
 } pa_qal_sink_msgs_t;
 
 bool pa_pal_sink_is_supported_sample_rate(uint32_t sample_rate);
