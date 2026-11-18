@@ -74,6 +74,7 @@ struct pal_voiceui_module_data {
     pa_dbus_protocol *dbus_protocol;
     pa_pal_voiceui_hooks *pal;
     bool is_session_started;
+    bool ssr_in_progress;
     uint32_t session_id;
     PA_LLIST_HEAD(struct pal_voiceui_session_data, sessions);
 };
@@ -112,6 +113,7 @@ static void start_recognition_v2(DBusConnection *conn, DBusMessage *msg, void *u
 #endif
 static void stop_recognition(DBusConnection *conn, DBusMessage *msg, void *userdata);
 static void get_buffer_size(DBusConnection *conn, DBusMessage *msg, void *userdata);
+static void get_stream_handle(DBusConnection *conn, DBusMessage *msg, void *userdata);
 static void read_buffer(DBusConnection *conn, DBusMessage *msg, void *userdata);
 static void stop_buffering(DBusConnection *conn, DBusMessage *msg, void *userdata);
 static void request_read_buffer(DBusConnection *conn, DBusMessage *msg, void *userdata);
@@ -121,10 +123,22 @@ static void get_interface_version(DBusConnection *conn, DBusMessage *msg, void *
 static void force_recognition(DBusConnection *conn, DBusMessage *msg, void *userdata);
 #endif
 static void cleanup_sessions(struct pal_voiceui_module_data *m_data);
+#ifdef ENABLE_CSHM
+static void cshm_alloc(DBusConnection *conn, DBusMessage *msg, void *userdata);
+static void cshm_dealloc(DBusConnection *conn, DBusMessage *msg, void *userdata);
+static void cshm_send_msg(DBusConnection *conn, DBusMessage *msg, void *userdata);
+static void cshm_get_tags_with_mod_info(DBusConnection *conn, DBusMessage *msg, void *userdata);
+#endif
 
 enum module_handler_index {
     MODULE_HANDLER_LOAD_SOUND_MODEL,
     MODULE_HANDLER_GET_INTERFACE_VERSION,
+#ifdef ENABLE_CSHM
+    MODULE_HANDLER_CSHM_ALLOC,
+    MODULE_HANDLER_CSHM_DEALLOC,
+    MODULE_HANDLER_CSHM_SEND_MSG,
+    MODULE_HANDLER_CSHM_GET_TAGS,
+#endif
     MODULE_HANDLER_MAX
 };
 
@@ -143,6 +157,7 @@ enum session_handler_index {
 #ifdef ENABLE_HIST_CAP
     SESSION_HANDLER_FORCE_RECOGNITION,
 #endif
+    SESSION_HANDLER_GET_STREAM_HANDLE,
     SESSION_HANDLER_MAX
 };
 
@@ -222,9 +237,51 @@ pa_dbus_arg_info read_buffer_available_event_args[] = {
 #endif
 };
 
+pa_dbus_arg_info get_stream_handle_args[] = {
+    {"stream_handle", "t", "out"},
+};
+
 pa_dbus_arg_info stop_buffering_done_event_args[] = {
     {"status", "i", NULL},
 };
+
+pa_dbus_arg_info ssr_event_args[] = {
+      {"ssr_online", "b", NULL},
+};
+
+#ifdef ENABLE_CSHM
+pa_dbus_arg_info cshm_alloc_args[] = {
+    {"size",   "u", "in"},
+    {"type",   "i", "in"},
+    {"flags",  "i", "in"},
+    {"ret",    "i", "out"},
+    {"mem_id", "i", "out"},
+    {"fd",     "h", "out"},
+};
+
+pa_dbus_arg_info cshm_dealloc_args[] = {
+    {"mem_id", "i", "in"},
+    {"ret",    "i", "out"},
+};
+
+pa_dbus_arg_info cshm_send_msg_args[] = {
+    {"stream_handle", "t",  "in"},
+    {"mem_id", "i", "in"},
+    {"offset", "i", "in"},
+    {"length", "i", "in"},
+    {"flags",  "i", "in"},
+    {"miid",   "i", "in"},
+    {"ret",    "i", "out"},
+};
+
+pa_dbus_arg_info cshm_get_tags_args[] = {
+    {"stream_handle", "t",  "in"},
+    {"size",     "u",  "in"},
+    {"ret",      "i",  "out"},
+    {"size_ret", "u",  "out"},
+    {"payload",  "ay", "out"},
+};
+#endif
 
 static pa_dbus_method_handler pal_voiceui_module_handlers[MODULE_HANDLER_MAX] = {
     [MODULE_HANDLER_LOAD_SOUND_MODEL] = {
@@ -237,6 +294,28 @@ static pa_dbus_method_handler pal_voiceui_module_handlers[MODULE_HANDLER_MAX] = 
         .arguments = get_interface_version_args,
         .n_arguments = sizeof(get_interface_version_args)/sizeof(pa_dbus_arg_info),
         .receive_cb = get_interface_version},
+#ifdef ENABLE_CSHM
+    [MODULE_HANDLER_CSHM_ALLOC] = {
+        .method_name = "CshmAlloc",
+        .arguments   = cshm_alloc_args,
+        .n_arguments = sizeof(cshm_alloc_args)/sizeof(pa_dbus_arg_info),
+        .receive_cb  = cshm_alloc},
+    [MODULE_HANDLER_CSHM_DEALLOC] = {
+        .method_name = "CshmDealloc",
+        .arguments   = cshm_dealloc_args,
+        .n_arguments = sizeof(cshm_dealloc_args)/sizeof(pa_dbus_arg_info),
+        .receive_cb  = cshm_dealloc},
+    [MODULE_HANDLER_CSHM_SEND_MSG] = {
+        .method_name = "CshmSendMsg",
+        .arguments   = cshm_send_msg_args,
+        .n_arguments = sizeof(cshm_send_msg_args)/sizeof(pa_dbus_arg_info),
+        .receive_cb  = cshm_send_msg},
+    [MODULE_HANDLER_CSHM_GET_TAGS] = {
+        .method_name = "GetTagsWithModuleInfo",
+        .arguments   = cshm_get_tags_args,
+        .n_arguments = sizeof(cshm_get_tags_args)/sizeof(pa_dbus_arg_info),
+        .receive_cb  = cshm_get_tags_with_mod_info},
+#endif
 };
 
 static pa_dbus_method_handler pal_voiceui_session_handlers[SESSION_HANDLER_MAX] = {
@@ -294,12 +373,18 @@ static pa_dbus_method_handler pal_voiceui_session_handlers[SESSION_HANDLER_MAX] 
         .n_arguments = sizeof(force_recognition_args)/sizeof(pa_dbus_arg_info),
         .receive_cb = force_recognition},
 #endif
+    [SESSION_HANDLER_GET_STREAM_HANDLE] = {
+        .method_name = "GetStreamHandle",
+        .arguments = get_stream_handle_args,
+        .n_arguments = sizeof(get_stream_handle_args)/sizeof(pa_dbus_arg_info),
+        .receive_cb = get_stream_handle},
 };
 
 enum signal_index {
     SIGNAL_DETECTION_EVENT,
     SIGNAL_READ_BUFFER_AVAILABLE_EVENT,
     SIGNAL_STOP_BUFFERING_DONE_EVENT,
+    SIGNAL_SSR_EVENT,
     SIGNAL_MAX
 };
 
@@ -316,6 +401,10 @@ static pa_dbus_signal_info det_event_signals[SIGNAL_MAX] = {
         .name = "StopBufferingDoneEvent",
         .arguments = stop_buffering_done_event_args,
         .n_arguments = sizeof(stop_buffering_done_event_args)/sizeof(pa_dbus_arg_info)},
+    [SIGNAL_SSR_EVENT] = {
+        .name = "SsrEvent",
+        .arguments = ssr_event_args,
+        .n_arguments = sizeof(ssr_event_args)/sizeof(pa_dbus_arg_info)},
 };
 
 static pa_dbus_interface_info module_interface_info = {
@@ -432,6 +521,61 @@ static void pa_pal_fill_default_attributes(struct pal_stream_attributes *stream_
     devices->config.bit_width = 16;
     devices->config.ch_info.channels = 1;
     memcpy(&devices->config.ch_info.ch_map, chmap, sizeof(chmap));
+}
+
+static void signal_ssr_event(struct pal_voiceui_session_data *ses_data, bool online) {
+    DBusMessage *message = NULL;
+    DBusMessageIter arg_i;
+    dbus_bool_t up = (dbus_bool_t)online;
+
+    pa_assert_se(message = dbus_message_new_signal(ses_data->obj_path,
+                    session_interface_info.name,
+                    det_event_signals[SIGNAL_SSR_EVENT].name));
+    dbus_message_iter_init_append(message, &arg_i);
+    dbus_message_iter_append_basic(&arg_i, DBUS_TYPE_BOOLEAN, &up);
+    pa_dbus_protocol_send_signal(ses_data->common->dbus_protocol, message);
+    dbus_message_unref(message);
+}
+
+static int32_t pal_global_event_callback(uint32_t event_id,
+                                        uint32_t *event_data,
+                                        uint64_t cookie) {
+    struct pal_voiceui_module_data *m_data = (struct pal_voiceui_module_data *)cookie;
+    struct pal_voiceui_session_data *ses_data;
+    card_status_t status;
+
+    if (!m_data || !event_data || event_id != PAL_SND_CARD_STATE)
+        return 0;
+
+    status = (card_status_t)(*event_data);
+
+    if (PAL_CARD_STATUS_DOWN(status)) {
+        m_data->ssr_in_progress = true;
+
+        PA_LLIST_FOREACH(ses_data, m_data->sessions) {
+            pa_mutex_lock(ses_data->mutex);
+            ses_data->recognition_started = false;
+            if (ses_data->thread_state == PAL_THREAD_READ_QUEUED) {
+                ses_data->thread_state = PAL_THREAD_IDLE;
+                pa_cond_signal(ses_data->cond, 0);
+            }
+            pa_mutex_unlock(ses_data->mutex);
+            signal_ssr_event(ses_data, false);
+        }
+
+        if (m_data->is_session_started) {
+            pa_hook_fire(&m_data->pal->hooks[PA_HOOK_PAL_VOICEUI_STOP_DETECTION], NULL);
+            m_data->is_session_started = false;
+        }
+
+    } else if (PAL_CARD_STATUS_UP(status)) {
+        m_data->ssr_in_progress = false;
+
+        PA_LLIST_FOREACH(ses_data, m_data->sessions)
+            signal_ssr_event(ses_data, true);
+    }
+
+    return 0;
 }
 
 static void signal_stop_buffering_done(struct pal_voiceui_session_data *ses_data,
@@ -1046,6 +1190,19 @@ static void get_buffer_size(DBusConnection *conn, DBusMessage *msg, void *userda
     pa_dbus_send_basic_value_reply(conn, msg, DBUS_TYPE_INT32, &in_buffer_size);
 }
 
+static void get_stream_handle(DBusConnection *conn, DBusMessage *msg, void *userdata) {
+    struct pal_voiceui_session_data *ses_data = userdata;
+    dbus_uint64_t handle;
+
+    pa_assert(conn);
+    pa_assert(msg);
+    pa_assert(userdata);
+
+    handle = (dbus_uint64_t)ses_data->ses_handle;
+    pa_log_debug("%s: ses_handle=%p", __func__, ses_data->ses_handle);
+    pa_dbus_send_basic_value_reply(conn, msg, DBUS_TYPE_UINT64, &handle);
+}
+
 static void stop_recognition(DBusConnection *conn, DBusMessage *msg, void *userdata) {
     struct pal_voiceui_session_data *ses_data = userdata;
     int status = 0;
@@ -1609,6 +1766,207 @@ static void cleanup_sessions(struct pal_voiceui_module_data *m_data) {
     }
 }
 
+#ifdef ENABLE_CSHM
+/* ------------------------------------------------------------------ */
+/* cshm_alloc                                                           */
+/* CshmAlloc(size:u, type:i, flags:i) -> (ret:i, mem_id:i, fd:h)       */
+/* ------------------------------------------------------------------ */
+static void cshm_alloc(DBusConnection *conn, DBusMessage *msg, void *userdata)
+{
+    DBusError error;
+    DBusMessage *reply = NULL;
+    dbus_uint32_t size = 0;
+    dbus_int32_t  type = 0, flags = 0;
+    pal_cshm_info_t mem_info = {};
+    int ret = -EINVAL;
+    dbus_int32_t mem_id_out = -1;
+    int fd_to_send = -1;
+
+    pa_assert(conn); pa_assert(msg); pa_assert(userdata);
+    dbus_error_init(&error);
+
+    if (!dbus_message_get_args(msg, &error,
+                               DBUS_TYPE_UINT32, &size,
+                               DBUS_TYPE_INT32,  &type,
+                               DBUS_TYPE_INT32,  &flags,
+                               DBUS_TYPE_INVALID)) {
+        pa_dbus_send_error(conn, msg, DBUS_ERROR_INVALID_ARGS, "%s", error.message);
+        dbus_error_free(&error);
+        return;
+    }
+
+    pa_log_debug("voiceui -> cshm_alloc:  size=%d, type=%d, flags=%d", size, type, flags);
+
+    mem_info.type  = (pal_cshm_type)type;
+    mem_info.flags = (uint32_t)flags;
+
+    ret = pal_cshm_alloc(size, &mem_info);
+    if (ret == 0) {
+        mem_id_out = (dbus_int32_t)mem_info.memID;
+        fd_to_send = mem_info.fd;
+    }
+
+    pa_assert_se((reply = dbus_message_new_method_return(msg)));
+
+    /* Send fd out-of-band using DBUS_TYPE_UNIX_FD */
+    dbus_int32_t fd_handle = -1;
+    if (ret == 0) {
+        fd_handle = fd_to_send;
+    }
+    dbus_message_append_args(reply,
+                             DBUS_TYPE_INT32,   &ret,
+                             DBUS_TYPE_INT32,   &mem_id_out,
+                             DBUS_TYPE_UNIX_FD, &fd_handle,
+                             DBUS_TYPE_INVALID);
+
+    pa_assert_se(dbus_connection_send(conn, reply, NULL));
+    dbus_message_unref(reply);
+
+    if (ret != 0)
+        pa_log_error("cshm_alloc: pal_cshm_alloc failed ret=%d", ret);
+}
+
+/* ------------------------------------------------------------------ */
+/* cshm_dealloc                                                         */
+/* CshmDealloc(mem_id:i) -> (ret:i)                                     */
+/* ------------------------------------------------------------------ */
+static void cshm_dealloc(DBusConnection *conn, DBusMessage *msg, void *userdata)
+{
+    DBusError    error;
+    DBusMessage *reply = NULL;
+    dbus_int32_t mem_id = -1;
+    dbus_int32_t ret    = -EINVAL;
+
+    pa_assert(conn); pa_assert(msg); pa_assert(userdata);
+    dbus_error_init(&error);
+
+    if (!dbus_message_get_args(msg, &error,
+                               DBUS_TYPE_INT32, &mem_id,
+                               DBUS_TYPE_INVALID)) {
+        pa_dbus_send_error(conn, msg, DBUS_ERROR_INVALID_ARGS, "%s", error.message);
+        dbus_error_free(&error);
+        return;
+    }
+
+    ret = (dbus_int32_t)pal_cshm_dealloc((pal_cshm_id_t)mem_id);
+
+    pa_assert_se((reply = dbus_message_new_method_return(msg)));
+    dbus_message_append_args(reply, DBUS_TYPE_INT32, &ret, DBUS_TYPE_INVALID);
+    pa_assert_se(dbus_connection_send(conn, reply, NULL));
+    dbus_message_unref(reply);
+    pa_log_debug("%s: mem_id=0x%x ret=%d", __func__, mem_id, ret);
+}
+
+/* ------------------------------------------------------------------ */
+/* cshm_send_msg                                                        */
+/* CshmSendMsg(mem_id:i, offset:i, length:i, flags:i, miid:i) -> (i)   */
+/* Called on the per-session object path.                               */
+/* ------------------------------------------------------------------ */
+static void cshm_send_msg(DBusConnection *conn, DBusMessage *msg, void *userdata)
+{
+    struct pal_voiceui_session_data *ses_data =
+        (struct pal_voiceui_session_data *)userdata;
+    DBusError     error;
+    DBusMessage  *reply = NULL;
+    dbus_uint64_t stream_handle = 0;
+    dbus_int32_t  mem_id = 0, offset = 0, length = 0, flags = 0, miid = 0;
+    dbus_int32_t  ret = -EINVAL;
+    char param_str[] = "sendMsg";
+
+    pa_assert(conn); pa_assert(msg); pa_assert(userdata);
+    dbus_error_init(&error);
+
+    if (!dbus_message_get_args(msg, &error,
+                               DBUS_TYPE_UINT64, &stream_handle,
+                               DBUS_TYPE_INT32,  &mem_id,
+                               DBUS_TYPE_INT32,  &offset,
+                               DBUS_TYPE_INT32,  &length,
+                               DBUS_TYPE_INT32,  &flags,
+                               DBUS_TYPE_INT32,  &miid,
+                               DBUS_TYPE_INVALID)) {
+        pa_dbus_send_error(conn, msg, DBUS_ERROR_INVALID_ARGS, "%s", error.message);
+        dbus_error_free(&error);
+        return;
+    }
+
+    pal_cshm_msg_payload_t payload = {};
+    payload.memID = (pal_cshm_id_t)mem_id;
+    payload.offset = (uint32_t)offset;
+    payload.length = (uint32_t)length;
+    payload.flags  = (uint32_t)flags;
+    payload.destID   = (uint32_t)miid;
+
+    ret = (dbus_int32_t)pal_stream_set_custom_param(
+        (pal_stream_handle_t *)stream_handle,
+        param_str, &payload, sizeof(pal_cshm_msg_payload_t));
+
+    pa_assert_se((reply = dbus_message_new_method_return(msg)));
+    dbus_message_append_args(reply, DBUS_TYPE_INT32, &ret, DBUS_TYPE_INVALID);
+    pa_assert_se(dbus_connection_send(conn, reply, NULL));
+    dbus_message_unref(reply);
+
+    pa_log_debug("%s: stream_handle=0x%lx mem_id=0x%x miid=0x%x flags=0x%x ret=%d",
+                 __func__, (unsigned long)stream_handle, mem_id, miid, flags, ret);
+}
+
+/* ------------------------------------------------------------------ */
+/* cshm_get_tags_with_mod_info                                          */
+/* GetTagsWithModuleInfo(size:u) -> (ret:i, size_ret:u, payload:ay)    */
+/* ------------------------------------------------------------------ */
+static void cshm_get_tags_with_mod_info(DBusConnection *conn,
+                                         DBusMessage *msg,
+                                         void *userdata)
+{
+    struct pal_voiceui_session_data *ses_data =
+        (struct pal_voiceui_session_data *)userdata;
+    DBusError    error;
+    DBusMessage *reply = NULL;
+    dbus_uint64_t stream_handle = 0;
+    dbus_uint32_t req_size = 0;
+    dbus_int32_t  ret      = -EINVAL;
+    uint8_t      *payload  = NULL;
+    size_t        sz       = 0;
+    dbus_uint32_t size_ret = 0;
+    DBusMessageIter arg_i, array_i;
+
+    pa_assert(conn); pa_assert(msg); pa_assert(userdata);
+    dbus_error_init(&error);
+
+    if (!dbus_message_get_args(msg, &error,
+                               DBUS_TYPE_UINT64, &stream_handle,
+                               DBUS_TYPE_UINT32, &req_size,
+                               DBUS_TYPE_INVALID)) {
+        pa_dbus_send_error(conn, msg, DBUS_ERROR_INVALID_ARGS, "%s", error.message);
+        dbus_error_free(&error);
+        return;
+    }
+
+    sz = (size_t)req_size;
+    if (sz > 0) {
+        payload = (uint8_t *)pa_xmalloc0(sz);
+    }
+
+    ret = (dbus_int32_t)pal_stream_get_tags_with_module_info(
+        (pal_stream_handle_t *)stream_handle, &sz, payload);
+
+    size_ret = (dbus_uint32_t)sz;
+
+    pa_assert_se((reply = dbus_message_new_method_return(msg)));
+    dbus_message_iter_init_append(reply, &arg_i);
+    dbus_message_iter_append_basic(&arg_i, DBUS_TYPE_INT32,  &ret);
+    dbus_message_iter_append_basic(&arg_i, DBUS_TYPE_UINT32, &size_ret);
+    dbus_message_iter_open_container(&arg_i, DBUS_TYPE_ARRAY, "y", &array_i);
+    if (ret == 0 && payload && sz > 0)
+        dbus_message_iter_append_fixed_array(&array_i, DBUS_TYPE_BYTE,
+                                             &payload, (int)sz);
+    dbus_message_iter_close_container(&arg_i, &array_i);
+    pa_assert_se(dbus_connection_send(conn, reply, NULL));
+
+    if (payload) pa_xfree(payload);
+    dbus_message_unref(reply);
+}
+#endif
+
 int pa__init(pa_module *m) {
     struct pal_voiceui_module_data *m_data;
     pa_modargs *ma;
@@ -1641,6 +1999,7 @@ int pa__init(pa_module *m) {
         pa_hook_init(&m_data->pal->hooks[i], NULL);
 
     pa_shared_set(m->core, "voice-ui-session", m_data->pal);
+    pal_register_global_callback(pal_global_event_callback, (uint64_t)m_data);
 
     return 0;
 
