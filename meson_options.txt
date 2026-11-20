@@ -221,6 +221,9 @@ option('enable-cshm',
 option('enable-ssr-recovery',
        type : 'boolean', value : false,
        description: 'Enable ssr event callback method')
+option('enable-ssr-event',
+       type : 'boolean', value : false,
+       description: 'Enable SSR event signal on voiceui card')
 
 # Echo cancellation
 

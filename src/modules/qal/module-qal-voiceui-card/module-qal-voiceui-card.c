@@ -74,7 +74,9 @@ struct pal_voiceui_module_data {
     pa_dbus_protocol *dbus_protocol;
     pa_pal_voiceui_hooks *pal;
     bool is_session_started;
+#ifdef ENABLE_SSR_EVENT
     bool ssr_in_progress;
+#endif
     uint32_t session_id;
     PA_LLIST_HEAD(struct pal_voiceui_session_data, sessions);
 };
@@ -245,9 +247,11 @@ pa_dbus_arg_info stop_buffering_done_event_args[] = {
     {"status", "i", NULL},
 };
 
+#ifdef ENABLE_SSR_EVENT
 pa_dbus_arg_info ssr_event_args[] = {
       {"ssr_online", "b", NULL},
 };
+#endif
 
 #ifdef ENABLE_CSHM
 pa_dbus_arg_info cshm_alloc_args[] = {
@@ -384,7 +388,9 @@ enum signal_index {
     SIGNAL_DETECTION_EVENT,
     SIGNAL_READ_BUFFER_AVAILABLE_EVENT,
     SIGNAL_STOP_BUFFERING_DONE_EVENT,
+#ifdef ENABLE_SSR_EVENT
     SIGNAL_SSR_EVENT,
+#endif
     SIGNAL_MAX
 };
 
@@ -401,10 +407,12 @@ static pa_dbus_signal_info det_event_signals[SIGNAL_MAX] = {
         .name = "StopBufferingDoneEvent",
         .arguments = stop_buffering_done_event_args,
         .n_arguments = sizeof(stop_buffering_done_event_args)/sizeof(pa_dbus_arg_info)},
+#ifdef ENABLE_SSR_EVENT
     [SIGNAL_SSR_EVENT] = {
         .name = "SsrEvent",
         .arguments = ssr_event_args,
         .n_arguments = sizeof(ssr_event_args)/sizeof(pa_dbus_arg_info)},
+#endif
 };
 
 static pa_dbus_interface_info module_interface_info = {
@@ -523,6 +531,7 @@ static void pa_pal_fill_default_attributes(struct pal_stream_attributes *stream_
     memcpy(&devices->config.ch_info.ch_map, chmap, sizeof(chmap));
 }
 
+#ifdef ENABLE_SSR_EVENT
 static void signal_ssr_event(struct pal_voiceui_session_data *ses_data, bool online) {
     DBusMessage *message = NULL;
     DBusMessageIter arg_i;
@@ -577,6 +586,7 @@ static int32_t pal_global_event_callback(uint32_t event_id,
 
     return 0;
 }
+#endif
 
 static void signal_stop_buffering_done(struct pal_voiceui_session_data *ses_data,
                                        int status) {
@@ -1999,7 +2009,9 @@ int pa__init(pa_module *m) {
         pa_hook_init(&m_data->pal->hooks[i], NULL);
 
     pa_shared_set(m->core, "voice-ui-session", m_data->pal);
+#ifdef ENABLE_SSR_EVENT
     pal_register_global_callback(pal_global_event_callback, (uint64_t)m_data);
+#endif
 
     return 0;
 
