@@ -1499,7 +1499,7 @@ static void load_sound_model(DBusConnection *conn, DBusMessage *msg, void *userd
     struct pal_voiceui_session_data *ses_data = NULL;
     pal_param_payload *prm_payload = NULL;
     struct pal_st_phrase_sound_model phrase_sound_model = {0, };
-    struct pal_st_phrase_sound_model *p_sound_model = NULL;
+    void *p_sound_model = NULL;
     struct pal_st_sound_model *common_sound_model = &phrase_sound_model.common;
     pal_stream_handle_t *stream_handle = NULL;
     DBusError error;
