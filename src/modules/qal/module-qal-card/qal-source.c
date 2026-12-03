@@ -29,6 +29,8 @@
 #include <pulse/rtclock.h>
 #include <pulsecore/device-port.h>
 #include <pulsecore/core-util.h>
+#include <pulsecore/mutex.h>
+#include <pulsecore/msgobject.h>
 #include <pulsecore/modargs.h>
 #include <pulsecore/thread.h>
 #include <pulsecore/thread-mq.h>
@@ -60,9 +62,26 @@
 #define PA_LOW_LATENCY_DURATION_MS 5
 #define PA_DEEP_BUFFER_DURATION_MS 20
 
+/* Chunk read on read_thread, posted to the I/O thread. */
 enum {
     PA_QAL_SOURCE_MESSAGE_PREPARE_START = PA_SOURCE_MESSAGE_MAX,
+    PA_PAL_SOURCE_MESSAGE_POST_CHUNK
 };
+
+/* Sent to read_thread, which owns the PAL stream (as LE2's qahw_thread). */
+enum {
+    PA_PAL_SOURCE_READ_MESSAGE_START,
+    PA_PAL_SOURCE_READ_MESSAGE_STANDBY
+};
+
+typedef struct {
+    pa_msgobject parent;
+    pa_pal_source_data *sdata;
+} pal_read_msg_obj;
+
+PA_DEFINE_PRIVATE_CLASS(pal_read_msg_obj, pa_msgobject);
+#define PAL_READ_MSG_OBJ(o) (pal_read_msg_obj_cast(o))
+
 
 static int restart_pal_source(pa_pal_source_data *sdata, pa_encoding_t encoding, pa_sample_spec *ss, pa_channel_map *map);
 static int create_pal_source(pa_pal_source_config *source, pa_pal_card_port_device_data *port_device_data, pa_pal_source_data *sdata);
@@ -203,18 +222,25 @@ static int pa_pal_source_fill_info(pa_pal_source_config *source, pal_source_data
     return 0;
 }
 
+/* Runs on read_thread. */
 static int pa_pal_source_start(pa_pal_source_data *sdata) {
     int rc = 0;
     pa_assert(sdata);
     pa_assert(sdata->pal_sdata);
     pal_source_data *pal_sdata = sdata->pal_sdata;
     pa_log_debug("%s", __func__);
+    pa_mutex_lock(pal_sdata->mutex);
 
     if (pal_sdata->standby) {
         if (!sdata->pal_source_opened) {
             rc = open_pal_source(sdata);
             if (rc) {
-                pa_log_error("open_pal_source failed, error %d", rc);
+                /* Keep pal_sdata: close and set_port still dereference it. The
+                 * read loop retries the open, e.g. PAL returns -EIO while the
+                 * ADSP restarts. */
+                pa_log_debug("open_pal_source failed, error %d", rc);
+                sdata->pa_sdata->reading = true;
+                pa_mutex_unlock(pal_sdata->mutex);
                 return rc;
             }
         }
@@ -222,16 +248,23 @@ static int pa_pal_source_start(pa_pal_source_data *sdata) {
         pa_log_debug("pal_stream_start returned %d", rc);
         if (rc) {
             pa_log_error("pal_stream_start failed, error %d", rc);
+            /* Close so the read loop retries open + start, instead of reading
+             * an unstarted stream. close_pal_source() takes pal_sdata->mutex. */
+            pa_mutex_unlock(pal_sdata->mutex);
             close_pal_source(sdata);
+            sdata->pa_sdata->reading = true;
             return rc;
         }
         pal_sdata->standby = false;
     } else {
         pa_log_debug("pal_stream already started");
     }
+    sdata->pa_sdata->reading = true;
+    pa_mutex_unlock(pal_sdata->mutex);
     return rc;
 }
 
+/* Runs on read_thread, between reads, so close waits for no in-flight read. */
 static int pa_pal_source_standby(pa_pal_source_data *sdata) {
     int rc = 0;
 
@@ -240,6 +273,9 @@ static int pa_pal_source_standby(pa_pal_source_data *sdata) {
 
     pa_log_debug("%s",__func__);
 
+    sdata->pa_sdata->reading = false;
+
+    /* close_pal_source() takes pal_sdata->mutex. */
     if (sdata->pal_source_opened) {
         rc = close_pal_source(sdata);
         if (PA_UNLIKELY(rc)) {
@@ -267,8 +303,9 @@ static int pa_pal_source_set_port_cb(pa_source *s, pa_device_port *p) {
     pa_assert(sdata);
     pa_assert(sdata->pal_sdata);
     pa_assert(sdata->pal_sdata->pal_device);
-    if (PA_SOURCE_IS_OPENED(s->state))
-        pa_assert(sdata->pal_sdata->stream_handle);
+
+    /* No stream_handle assert: read_thread opens the stream after the source is
+     * already OPENED. */
 
     port_device_data = PA_DEVICE_PORT_DATA(p);
     pa_assert(port_device_data);
@@ -308,14 +345,16 @@ static int pa_pal_source_set_port_cb(pa_source *s, pa_device_port *p) {
         goto end;
     }
 
+    pa_mutex_lock(sdata->pal_sdata->mutex);
     if (PA_SOURCE_IS_RUNNING(s->state)) {
-        pa_mutex_lock(sdata->pal_sdata->mutex);
-        ret = pa_pal_util_set_device(sdata->pal_sdata->stream_handle, port_device_data->device,
-                                                            &param_device_connection);
-        pa_mutex_unlock(sdata->pal_sdata->mutex);
+        /* Not opened yet: open_pal_source uses pal_device->id set below. */
+        if (sdata->pal_sdata->stream_handle)
+            ret = pa_pal_util_set_device(sdata->pal_sdata->stream_handle, port_device_data->device,
+                                                           &param_device_connection);
         if (PA_UNLIKELY(ret)) {
             pa_log_error("Set device %d of stream_handle %p failed %d", param_device_connection.id,
                                             sdata->pal_sdata->stream_handle, ret);
+            pa_mutex_unlock(sdata->pal_sdata->mutex);
             goto end;
         }
     }
@@ -332,6 +371,7 @@ static int pa_pal_source_set_port_cb(pa_source *s, pa_device_port *p) {
     else
         pa_strlcpy(sdata->pal_sdata->pal_device->custom_config.custom_key, "",
                 sizeof(sdata->pal_sdata->pal_device->custom_config.custom_key));
+    pa_mutex_unlock(sdata->pal_sdata->mutex);
 
     pa_log_info("%s Set port of %p to %s", __func__, sdata->pal_sdata, p->name);
 
@@ -351,12 +391,44 @@ static int pa_pal_source_set_state_in_io_thread_cb(pa_source *s, pa_source_state
 
     pa_log_debug("New state is: %d", new_state);
 
-    if (PA_SOURCE_IS_OPENED(new_state) && !PA_SOURCE_IS_OPENED(s->thread_info.state))
-        r = pa_pal_source_start(source_data);
-    else if (new_state == PA_SOURCE_SUSPENDED)
-        r = pa_pal_source_standby(source_data);
+    /* Resume and standby are posted: neither PAL open/start nor an in-flight
+     * read may stall the source I/O thread or the main thread waiting on it.
+     * Generation tags let the I/O thread drop chunks captured before suspend. */
 
+    if (PA_SOURCE_IS_OPENED(new_state) && !PA_SOURCE_IS_OPENED(s->thread_info.state))
+        pa_asyncmsgq_post(source_data->pa_sdata->read_thread_mq.inq, source_data->pa_sdata->read_msg,
+                          PA_PAL_SOURCE_READ_MESSAGE_START,
+                          PA_UINT_TO_PTR(++source_data->pa_sdata->io_gen), 0, NULL, NULL);
+    else if (new_state == PA_SOURCE_SUSPENDED)
+        pa_asyncmsgq_post(source_data->pa_sdata->read_thread_mq.inq, source_data->pa_sdata->read_msg,
+                          PA_PAL_SOURCE_READ_MESSAGE_STANDBY,
+                          PA_UINT_TO_PTR(++source_data->pa_sdata->io_gen), 0, NULL, NULL);
     return r;
+}
+
+static int pa_pal_source_read_process_msg(pa_msgobject *o, int code, void *data, int64_t offset, pa_memchunk *chunk) {
+    pa_pal_source_data *sdata = PAL_READ_MSG_OBJ(o)->sdata;
+    uint32_t gen = PA_PTR_TO_UINT(data);
+
+    pa_assert(sdata);
+
+    switch (code) {
+        case PA_PAL_SOURCE_READ_MESSAGE_START:
+            sdata->pa_sdata->read_gen = gen;
+            /* A failed open or start leaves the stream closed; the read loop retries it. */
+            if (pa_pal_source_start(sdata))
+                pa_log_error("PAL stream open/start failed, retrying every 500 ms");
+            return 0;
+
+        case PA_PAL_SOURCE_READ_MESSAGE_STANDBY:
+            sdata->pa_sdata->read_gen = gen;
+            return pa_pal_source_standby(sdata);
+
+        default:
+            break;
+    }
+
+    return -1;
 }
 
 static int pa_pal_source_process_msg(pa_msgobject *o, int code, void *data, int64_t offset, pa_memchunk *chunk) {
@@ -376,7 +448,20 @@ static int pa_pal_source_process_msg(pa_msgobject *o, int code, void *data, int6
         }
 
         case PA_QAL_SOURCE_MESSAGE_PREPARE_START:
-            return pa_pal_source_start(source_data);
+            pa_asyncmsgq_post(source_data->pa_sdata->read_thread_mq.inq, source_data->pa_sdata->read_msg,
+                              PA_PAL_SOURCE_READ_MESSAGE_START,
+                              PA_UINT_TO_PTR(++source_data->pa_sdata->io_gen), 0, NULL, NULL);
+            return 0;
+
+        case PA_PAL_SOURCE_MESSAGE_POST_CHUNK: {
+            uint32_t gen = PA_PTR_TO_UINT(data);
+
+            /* Drop chunks read before suspend or before a newer resume. */
+            if (gen == source_data->pa_sdata->io_gen &&
+                PA_SOURCE_IS_OPENED(source_data->pa_sdata->source->thread_info.state))
+                pa_source_post(source_data->pa_sdata->source, chunk);
+            return 0;
+        }
 
         default:
              break;
@@ -495,76 +580,26 @@ static pa_idxset* pa_pal_source_get_formats(pa_source *s) {
     return pa_idxset_copy(sdata->pa_sdata->formats, (pa_copy_func_t) pa_format_info_copy);
 }
 
+/* Message-only I/O thread: chunks arrive via PA_PAL_SOURCE_MESSAGE_POST_CHUNK. */
 static void pa_pal_source_thread_func(void *userdata) {
     pa_pal_source_data *source_data = (pa_pal_source_data *)userdata;
     pa_source_data *pa_sdata = NULL;
-    pal_source_data *pal_sdata = NULL;
+    int ret;
 
     pa_assert(source_data);
 
     pa_sdata = source_data->pa_sdata;
-    pal_sdata = source_data->pal_sdata;
 
     pa_assert(pa_sdata);
-    pa_assert(pal_sdata);
 
     pa_log_debug("Source IO Thread starting up");
+
+    if (pa_sdata->source->core->realtime_scheduling)
+        pa_thread_make_realtime(pa_sdata->source->core->realtime_priority);
 
     pa_thread_mq_install(&pa_sdata->thread_mq);
 
     for (;;) {
-        int ret;
-        pa_rtpoll_set_timer_disabled(pa_sdata->rtpoll);
-
-        if (PA_SOURCE_IS_OPENED(pa_sdata->source->thread_info.state)) {
-            pa_memchunk chunk;
-            void *data;
-            struct pal_buffer in_buf;
-
-            memset(&in_buf, 0, sizeof(struct pal_buffer));
-#ifdef ENABLE_TIMESTAMP
-            struct timespec ts = {0};
-            in_buf.ts = &ts;
-#endif
-            chunk.memblock = pa_memblock_new(pa_sdata->source->core->mempool, pal_sdata->buffer_size);
-            data = pa_memblock_acquire(chunk.memblock);
-            chunk.length = pa_memblock_get_length(chunk.memblock);
-            chunk.index = 0;
-
-            in_buf.buffer = data;
-            in_buf.size = chunk.length;
-#ifdef ENABLE_TIMESTAMP
-            pa_log_debug("pal buffer %p, in_buf.buffer:%p, in_buf.ts:%p, in_buf.size:%zu",
-                         &in_buf, in_buf.buffer, in_buf.ts, in_buf.size);
-#endif
-            pa_mutex_lock(pal_sdata->mutex);
-            if (pal_sdata->stream_handle) {
-                if ((ret = pal_stream_read(pal_sdata->stream_handle, &in_buf)) <= 0) {
-                    pa_log_error("pal_stream_read failed, ret = %d", ret);
-                    pa_msleep(pa_bytes_to_usec(in_buf.size, &pa_sdata->source->sample_spec)/1000);
-                    ret = in_buf.size;
-                }
-            }
-            pa_mutex_unlock(pal_sdata->mutex);
-            chunk.length = ret;
-#ifdef ENABLE_TIMESTAMP
-            pa_log_debug("ret:%d, get timestamp %ld", ret, in_buf.ts->tv_nsec);
-#endif
-
-#ifdef SOURCE_DUMP_ENABLED
-            pa_log_debug("chunk length %d chunk index %d in_buf.size %d ",chunk.length, chunk.index, ret);
-            if ((ret = write(pal_sdata->write_fd, in_buf.buffer, ret)) < 0)
-                    pa_log_error("write to fd failed %d", ret);
-#endif
-            /* FIXME: don't post if read fails */
-            pa_memblock_release(chunk.memblock);
-            pa_source_post(pa_sdata->source, &chunk);
-            pa_memblock_unref(chunk.memblock);
-
-            pa_rtpoll_set_timer_absolute(pa_sdata->rtpoll, pa_rtclock_now());
-        }
-
-        /* nothing to do. Let's sleep */
         if ((ret = pa_rtpoll_run(pa_sdata->rtpoll)) < 0)
             goto fail;
 
@@ -580,6 +615,156 @@ fail:
 
 finish:
     pa_log_debug("Source IO Thread shutting down");
+}
+
+/* Owns the PAL stream. Every wait is an rtpoll wait, so START / STANDBY /
+ * SHUTDOWN are handled promptly, never behind a sleep. */
+static void pa_pal_source_read_thread_func(void *userdata) {
+    pa_pal_source_data *source_data = (pa_pal_source_data *)userdata;
+    pa_source_data *pa_sdata = NULL;
+    pal_source_data *pal_sdata = NULL;
+    int ret;
+
+    pa_assert(source_data);
+
+    pa_sdata = source_data->pa_sdata;
+    pal_sdata = source_data->pal_sdata;
+
+    pa_assert(pa_sdata);
+    pa_assert(pal_sdata);
+
+    pa_log_debug("Source read thread starting up");
+
+    if (pa_sdata->source->core->realtime_scheduling)
+        pa_thread_make_realtime(pa_sdata->source->core->realtime_priority);
+
+    pa_thread_mq_install(&pa_sdata->read_thread_mq);
+
+    /* Track consecutive abnormal reads (failures OR positive-but-
+     * short fills) to rate-limit logs and slow retry when the device is gone.
+     * (Option M idea co-authored by gatran.) */
+    unsigned consec_fail = 0;
+    bool quenched = false;
+
+    for (;;) {
+        bool abnormal_read = false;
+        pa_memchunk chunk;
+        struct pal_buffer in_buf;
+        void *data;
+
+        pa_rtpoll_set_timer_disabled(pa_sdata->read_rtpoll);
+
+        /* Retry a failed open or start; otherwise the source stays silent until
+         * the next resume. */
+        if (pa_sdata->reading && !source_data->pal_source_opened) {
+            if (pa_pal_source_start(source_data))
+                pa_rtpoll_set_timer_relative(pa_sdata->read_rtpoll, 500 * 1000);
+            else
+                pa_log_info("PAL stream recovered");
+        }
+
+        if (pa_sdata->reading && source_data->pal_source_opened) {
+            chunk.memblock = pa_memblock_new(pa_sdata->source->core->mempool, pal_sdata->buffer_size);
+            chunk.index = 0;
+            chunk.length = pa_memblock_get_length(chunk.memblock);
+            data = pa_memblock_acquire(chunk.memblock);
+
+            memset(&in_buf, 0, sizeof(struct pal_buffer));
+#ifdef ENABLE_TIMESTAMP
+            struct timespec ts = {0};
+            in_buf.ts = &ts;
+#endif
+
+            in_buf.buffer = data;
+            in_buf.size = chunk.length;
+#ifdef ENABLE_TIMESTAMP
+            pa_log_debug("pal buffer %p, in_buf.buffer:%p, in_buf.ts:%p, in_buf.size:%zu",
+                         &in_buf, in_buf.buffer, in_buf.ts, in_buf.size);
+#endif
+            ret = 0;
+            /* Read inside the mutex; defer log / counter updates
+             * until AFTER releasing it so set_port isn't blocked while we
+             * throttle. */
+            pa_mutex_lock(pal_sdata->mutex);
+            if (pal_sdata->stream_handle) {
+                ret = pal_stream_read(pal_sdata->stream_handle, &in_buf);
+                if (ret <= 0)
+                    abnormal_read = true;
+                else if ((size_t) ret > in_buf.size) {
+                    pa_log_warn("pal_stream_read returned too many bytes: ret=%d expected=%zu", ret, in_buf.size);
+                    abnormal_read = true;
+                    ret = 0;
+                } else if ((size_t) ret < in_buf.size) {
+                    /* Forward valid short reads but still back off and rate-limit logs. */
+                    abnormal_read = true;
+                }
+            } else {
+                /* No handle: take the throttled path instead of spinning. */
+                abnormal_read = true;
+            }
+            pa_mutex_unlock(pal_sdata->mutex);
+
+            if (abnormal_read) {
+                if (consec_fail == 0)
+                    pa_log_warn("pal_stream_read abnormal: ret=%d expected=%zu", ret, in_buf.size);
+                if (++consec_fail == 50) {
+                    pa_log_warn("quenching after %u abnormal reads (ret=%d/%zu)", consec_fail, ret, in_buf.size);
+                    quenched = true;
+                }
+                if (ret <= 0)
+                    ret = 0;
+            } else if (ret > 0) {
+                if (quenched) {
+                    pa_log_warn("reads recovered after %u abnormal", consec_fail);
+                    quenched = false;
+                }
+                consec_fail = 0;
+            }
+
+            chunk.length = ret > 0 ? (size_t) ret : 0;
+#ifdef ENABLE_TIMESTAMP
+            pa_log_debug("ret:%d, get timestamp %ld", ret, in_buf.ts->tv_nsec);
+#endif
+
+#ifdef SOURCE_DUMP_ENABLED
+            pa_log_debug("chunk length %zu chunk index %zu in_buf.size %zu ", chunk.length, chunk.index, in_buf.size);
+            if (chunk.length > 0 && (ret = write(pal_sdata->write_fd, in_buf.buffer, chunk.length)) < 0)
+                    pa_log_error("write to fd failed %d", ret);
+#endif
+            pa_memblock_release(chunk.memblock);
+            if (chunk.length > 0)
+                pa_asyncmsgq_post(pa_sdata->thread_mq.inq, PA_MSGOBJECT(pa_sdata->source),
+                                  PA_PAL_SOURCE_MESSAGE_POST_CHUNK, PA_UINT_TO_PTR(pa_sdata->read_gen),
+                                  0, &chunk, NULL);
+            pa_memblock_unref(chunk.memblock);
+
+            if (!abnormal_read) {
+                pa_rtpoll_set_timer_absolute(pa_sdata->read_rtpoll, pa_rtclock_now());
+            } else if (quenched) {
+                /* slow the retry cadence while quenched */
+                pa_rtpoll_set_timer_relative(pa_sdata->read_rtpoll, 500 * 1000 /* 500 ms in usec */);
+            } else {
+                /* Back off one buffer, as the qahw source did on a failed read. */
+                pa_rtpoll_set_timer_relative(pa_sdata->read_rtpoll,
+                                             pa_bytes_to_usec(in_buf.size, &pa_sdata->source->sample_spec));
+            }
+        }
+
+        if ((ret = pa_rtpoll_run(pa_sdata->read_rtpoll)) < 0)
+            goto fail;
+
+        if (ret == 0)
+            goto finish;
+    }
+
+fail:
+    /* If this was no regular exit from the loop we have to continue
+     * processing messages until we received PA_MESSAGE_SHUTDOWN */
+    pa_asyncmsgq_post(pa_sdata->read_thread_mq.outq, PA_MSGOBJECT(pa_sdata->source->core), PA_CORE_MESSAGE_UNLOAD_MODULE, pa_sdata->source->module, 0, NULL, NULL);
+    pa_asyncmsgq_wait_for(pa_sdata->read_thread_mq.inq, PA_MESSAGE_SHUTDOWN);
+
+finish:
+    pa_log_debug("Source read thread shutting down");
 }
 
 static int open_pal_source(pa_pal_source_data *sdata) {
@@ -703,7 +888,7 @@ static int restart_pal_source(pa_pal_source_data *sdata, pa_encoding_t encoding,
 
     pal_sdata = sdata->pal_sdata;
     if (!pal_sdata->standby) {
-        rc = close_pal_source((pa_pal_source_data *)sdata->pal_sdata);
+        rc = close_pal_source(sdata);
         if (rc) {
             pa_log_error("close_pal_source failed, error %d", rc);
             goto exit;
@@ -753,11 +938,17 @@ exit:
     return rc;
 }
 
-static int free_pal_source(pal_source_data *pal_sdata) {
+static int free_pal_source(pa_pal_source_data *sdata) {
     int rc = 0;
+    pal_source_data *pal_sdata = NULL;
+
+    pa_assert(sdata);
+    pa_assert(sdata->pal_sdata);
+
+    pal_sdata = sdata->pal_sdata;
 
     if (!pal_sdata->standby) {
-        rc = close_pal_source((pa_pal_source_data *)pal_sdata);
+        rc = close_pal_source(sdata);
         if (rc) {
             pa_log_error("close_pal_source failed, error %d", rc);
         }
@@ -902,6 +1093,18 @@ static int create_pa_source(pa_module *m, char *source_name, char *description, 
         goto fail;
     }
 
+    pa_sdata->read_rtpoll = pa_rtpoll_new();
+    pa_thread_mq_init(&pa_sdata->read_thread_mq, m->core->mainloop, pa_sdata->read_rtpoll);
+    pa_sdata->read_msg = PA_MSGOBJECT(pa_msgobject_new(pal_read_msg_obj));
+    pa_sdata->read_msg->process_msg = pa_pal_source_read_process_msg;
+    PAL_READ_MSG_OBJ(pa_sdata->read_msg)->sdata = source_data;
+
+    pa_sdata->read_thread = pa_thread_new(source_name, pa_pal_source_read_thread_func, source_data);
+    if (PA_UNLIKELY(pa_sdata->read_thread == NULL)) {
+        pa_log_error("Could not spawn read thread");
+        goto fail;
+    }
+
     if (!source_suspended_on_create) {
         /* Start PAL before publishing. */
         if (pa_asyncmsgq_send(pa_sdata->thread_mq.inq,
@@ -921,10 +1124,22 @@ fail :
     if (source_data->pal_source_opened)
         close_pal_source(source_data);
 
+    if (pa_sdata->read_thread) {
+        pa_asyncmsgq_send(pa_sdata->read_thread_mq.inq, NULL, PA_MESSAGE_SHUTDOWN, NULL, 0, NULL);
+        pa_thread_free(pa_sdata->read_thread);
+    }
+
     if (pa_sdata->thread) {
         pa_asyncmsgq_send(pa_sdata->thread_mq.inq, NULL, PA_MESSAGE_SHUTDOWN, NULL, 0, NULL);
         pa_thread_free(pa_sdata->thread);
     }
+
+    if (pa_sdata->read_rtpoll) {
+        pa_thread_mq_done(&pa_sdata->read_thread_mq);
+        pa_rtpoll_free(pa_sdata->read_rtpoll);
+    }
+    if (pa_sdata->read_msg)
+        pa_msgobject_unref(pa_sdata->read_msg);
 
     if (pa_sdata->source) {
         pa_source_unlink(pa_sdata->source);
@@ -953,12 +1168,22 @@ static int free_pa_source(pa_source_data *pa_sdata) {
     pa_assert(pa_sdata->source);
     pa_assert(pa_sdata->thread);
     pa_assert(pa_sdata->rtpoll);
+    pa_assert(pa_sdata->read_thread);
+    pa_assert(pa_sdata->read_rtpoll);
+    pa_assert(pa_sdata->read_msg);
 
     pa_log_debug("closing pa source %p", pa_sdata->source);
 
     if (PA_SOURCE_IS_OPENED(pa_sdata->source->state))
         pa_source_suspend(pa_sdata->source, true, PA_SUSPEND_USER);
     pa_source_unlink(pa_sdata->source);
+
+    /* Join the reader before the I/O thread so no chunk is posted to a dead queue. */
+    pa_asyncmsgq_send(pa_sdata->read_thread_mq.inq, NULL, PA_MESSAGE_SHUTDOWN, NULL, 0, NULL);
+    pa_thread_free(pa_sdata->read_thread);
+    pa_thread_mq_done(&pa_sdata->read_thread_mq);
+    pa_rtpoll_free(pa_sdata->read_rtpoll);
+    pa_msgobject_unref(pa_sdata->read_msg);
 
     pa_asyncmsgq_send(pa_sdata->thread_mq.inq, NULL, PA_MESSAGE_SHUTDOWN, NULL, 0, NULL);
     pa_thread_free(pa_sdata->thread);
@@ -1087,7 +1312,7 @@ int pa_pal_source_create(pa_module *m, pa_card *card, const char *driver, const 
     pa_hashmap_free(ports);
     if (PA_UNLIKELY(rc)) {
         pa_log_error("Could not create pa source for source %s, error %d", source->name, rc);
-        free_pal_source(sdata->pal_sdata);
+        free_pal_source(sdata);
         pa_xfree(sdata);
         sdata = NULL;
     }
@@ -1106,6 +1331,6 @@ void pa_pal_source_close(pa_pal_source_handle_t *handle) {
     pa_assert(sdata->pa_sdata);
 
     free_pa_source(sdata->pa_sdata);
-    free_pal_source(sdata->pal_sdata);
+    free_pal_source(sdata);
     pa_xfree(sdata);
 }
