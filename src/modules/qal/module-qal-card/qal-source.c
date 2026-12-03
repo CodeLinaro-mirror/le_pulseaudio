@@ -395,6 +395,9 @@ static int pa_pal_source_set_state_in_io_thread_cb(pa_source *s, pa_source_state
      * read may stall the source I/O thread or the main thread waiting on it.
      * Generation tags let the I/O thread drop chunks captured before suspend. */
 
+    if (new_state == PA_SOURCE_SUSPENDED || !PA_SOURCE_IS_OPENED(s->thread_info.state))
+        source_data->pa_sdata->last_post_time = 0;
+
     if (PA_SOURCE_IS_OPENED(new_state) && !PA_SOURCE_IS_OPENED(s->thread_info.state))
         pa_asyncmsgq_post(source_data->pa_sdata->read_thread_mq.inq, source_data->pa_sdata->read_msg,
                           PA_PAL_SOURCE_READ_MESSAGE_START,
@@ -443,7 +446,17 @@ static int pa_pal_source_process_msg(pa_msgobject *o, int code, void *data, int6
 
     switch (code) {
         case PA_SOURCE_MESSAGE_GET_LATENCY: {
-            *((pa_usec_t*) data) = 0;
+            pa_source_data *pa_sdata = source_data->pa_sdata;
+            pal_source_data *pal_sdata = source_data->pal_sdata;
+            pa_usec_t latency = 0;
+
+            if (PA_SOURCE_IS_OPENED(pa_sdata->source->thread_info.state) && pa_sdata->last_post_time) {
+              pa_usec_t max = pa_bytes_to_usec(pal_sdata->buffer_size, &pa_sdata->source->sample_spec);
+                latency = pa_rtclock_now() - pa_sdata->last_post_time;
+                if (latency > max)
+                    latency = max;
+            }
+            *((pa_usec_t *) data) = latency;
             return 0;
         }
 
@@ -458,8 +471,10 @@ static int pa_pal_source_process_msg(pa_msgobject *o, int code, void *data, int6
 
             /* Drop chunks read before suspend or before a newer resume. */
             if (gen == source_data->pa_sdata->io_gen &&
-                PA_SOURCE_IS_OPENED(source_data->pa_sdata->source->thread_info.state))
+                PA_SOURCE_IS_OPENED(source_data->pa_sdata->source->thread_info.state)) {
                 pa_source_post(source_data->pa_sdata->source, chunk);
+                source_data->pa_sdata->last_post_time = pa_rtclock_now();
+            }
             return 0;
         }
 
@@ -1050,7 +1065,7 @@ static int create_pa_source(pa_module *m, char *source_name, char *description, 
         pa_log_debug("Source %s: will start suspended", source_name);
     }
 
-    pa_sdata->source = pa_source_new(m->core, &new_data, PA_SOURCE_HARDWARE);
+    pa_sdata->source = pa_source_new(m->core, &new_data, PA_SOURCE_HARDWARE | PA_SOURCE_LATENCY);
     if (!pa_sdata->source) {
         pa_log_error("Could not create source");
         goto fail;

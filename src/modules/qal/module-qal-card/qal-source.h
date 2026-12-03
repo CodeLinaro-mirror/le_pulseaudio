@@ -93,6 +93,7 @@ typedef struct {
     pa_rtpoll *read_rtpoll;
     pa_msgobject *read_msg;
     bool reading; /* read_thread only */
+    pa_usec_t last_post_time;
     uint32_t io_gen; /* source I/O thread only */
     uint32_t read_gen; /* read_thread only */
 } pa_source_data;
