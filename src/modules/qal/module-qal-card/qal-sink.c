@@ -27,6 +27,7 @@
 #include <math.h>
 
 #include <pulse/rtclock.h>
+#include <pulse/timeval.h>
 #include <pulse/util.h>
 #include <pulsecore/core-rtclock.h>
 #include <pulsecore/core-format.h>
@@ -65,6 +66,15 @@
 #define PA_DEVICE_OUT_USB_HEADSET_BUFFER_SIZE 192
 #define PA_PAL_SINK_TARGET_CLOSED 0
 #define PA_PAL_SINK_TARGET_OPEN   1
+#define PA_PAL_SINK_TS_REFRESH_USEC (100 * PA_USEC_PER_MSEC)
+
+typedef struct {
+    uint32_t gen;
+    int rc;
+    uint64_t latency_us;
+    bool ts_valid;
+    uint64_t ts_session_time;
+} pal_sink_write_done;
 
 typedef struct {
     struct pa_idxset *sinks;
@@ -307,6 +317,34 @@ static int pa_pal_sink_fill_info(pa_pal_sink_config *sink, pal_sink_data *pal_sd
     return 0;
 }
 
+static uint64_t pa_pal_sink_latency_from_snapshot(const pa_sample_spec *ss, uint64_t bytes_written,
+                                                  uint64_t abs_qtimer_time_stamp, uint64_t session_time_stamp) {
+    uint64_t bytes_rendered, cur_qtimer, cur_session_time;
+    int64_t ticks = 0;
+
+#if defined __aarch64__
+    asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+#else
+    asm volatile("mrrc p15, 1, %Q0, %R0, c14" : "=r"(ticks));
+#endif
+    cur_qtimer = (uint64_t)(ticks * 10/192);
+
+    if (abs_qtimer_time_stamp > cur_qtimer) {
+        uint64_t time_in_future = abs_qtimer_time_stamp - cur_qtimer;
+        if (time_in_future >= session_time_stamp)
+            return 0;
+        cur_session_time = session_time_stamp - time_in_future;
+    } else {
+        cur_session_time = session_time_stamp + (cur_qtimer - abs_qtimer_time_stamp);
+    }
+
+    bytes_rendered = pa_usec_to_bytes(cur_session_time, ss);
+    if (bytes_written <= bytes_rendered)
+        return 0;
+
+    return pa_bytes_to_usec(bytes_written - bytes_rendered, ss);
+}
+
 static uint64_t pa_pal_sink_get_latency(pa_pal_sink_data *sdata) {
     int rc;
     uint64_t bytes_rendered;
@@ -334,6 +372,12 @@ static uint64_t pa_pal_sink_get_latency(pa_pal_sink_data *sdata) {
      * querying PAL here would block the IO thread and, through it, the main loop. */
     if (pal_sdata->async_start && !pal_sdata->ready)
         return 0;
+
+    if (pal_sdata->async_write) {
+        if (pal_sdata->io_ts_valid)
+            pa_sdata->sink->sess_time = pal_sdata->io_ts_session_time;
+        return pal_sdata->io_latency_us;
+    }
 
     pa_assert(sdata->pal_sdata->stream_handle);
 
@@ -465,6 +509,75 @@ static int pa_pal_sink_standby(pa_pal_sink_data *sdata) {
     return 0;
 }
 
+static int pa_pal_sink_worker_refresh_timestamp(pal_sink_data *pal_sdata) {
+    struct pal_session_time stime = {0};
+    int rc;
+
+    rc = pal_get_timestamp(pal_sdata->stream_handle, &stime);
+    if (rc) {
+        pal_sdata->ts_valid = false;
+        return rc;
+    }
+
+    pal_sdata->ts_abs_qtimer = (uint64_t)(((uint64_t)stime.absolute_time.value_msw << 32) | (uint64_t)stime.absolute_time.value_lsw);
+    pal_sdata->ts_session_time = (uint64_t)(((uint64_t)stime.session_time.value_msw << 32) | (uint64_t)stime.session_time.value_lsw);
+    pal_sdata->ts_taken = pa_rtclock_now();
+    pal_sdata->ts_valid = pal_sdata->ts_session_time != 0 && pal_sdata->ts_abs_qtimer != 0;
+
+    return pal_sdata->ts_valid ? 0 : -1;
+}
+
+static void pa_pal_sink_worker_write(pa_pal_sink_data *sdata, uint32_t gen, pa_memchunk *chunk) {
+    pal_sink_data *pal_sdata = sdata->pal_sdata;
+    pal_sink_write_done *done = pa_xnew0(pal_sink_write_done, 1);
+    pa_sample_spec ss = pal_sdata->worker_sample_spec;
+    bool current;
+    int rc = -1;
+
+    pa_mutex_lock(pal_sdata->worker_mutex);
+    current = (gen == pal_sdata->worker_applied_gen && pal_sdata->worker_target == PA_PAL_SINK_TARGET_OPEN);
+    pa_mutex_unlock(pal_sdata->worker_mutex);
+
+    if (current && !pal_sdata->standby && chunk->memblock) {
+        struct pal_buffer out_buf;
+        void *data;
+
+        memset(&out_buf, 0, sizeof(struct pal_buffer));
+        data = pa_memblock_acquire(chunk->memblock);
+        out_buf.buffer = (uint8_t *)data + chunk->index;
+        out_buf.size = chunk->length;
+
+        pa_mutex_lock(pal_sdata->mutex);
+        if (pal_sdata->stream_handle)
+            rc = pal_stream_write(pal_sdata->stream_handle, &out_buf);
+        pa_mutex_unlock(pal_sdata->mutex);
+
+        pa_memblock_release(chunk->memblock);
+
+        if (rc) {
+            pa_log_error("Could not write data: %d", rc);
+        } else {
+            pal_sdata->bytes_written += out_buf.size;
+            if (pal_sdata->stream_handle &&
+                (!pal_sdata->ts_valid || pa_rtclock_now() - pal_sdata->ts_taken >= PA_PAL_SINK_TS_REFRESH_USEC))
+                pa_pal_sink_worker_refresh_timestamp(pal_sdata);
+        }
+    }
+
+    done->gen = gen;
+    done->rc = rc;
+    if (pal_sdata->ts_valid)
+        done->latency_us = pa_pal_sink_latency_from_snapshot(&ss, pal_sdata->bytes_written,
+                                                             pal_sdata->ts_abs_qtimer, pal_sdata->ts_session_time);
+    else
+        done->latency_us = pa_bytes_to_usec(pal_sdata->bytes_written, &ss);
+    done->ts_valid = pal_sdata->ts_valid;
+    done->ts_session_time = pal_sdata->ts_session_time;
+
+    pa_asyncmsgq_post(sdata->pa_sdata->thread_mq.inq, PA_MSGOBJECT(sdata->pa_sdata->sink),
+                      PA_QAL_SINK_MESSAGE_WRITE_DONE, done, 0, NULL, pa_xfree);
+}
+
 static void pa_pal_sink_start_failed_msg_free(void *p) {
     pal_sink_start_failed_msg *msg = p;
 
@@ -539,6 +652,7 @@ static void pa_pal_sink_worker_func(void *userdata) {
     pal_audio_fmt_t cfg_fmt = 0;
     struct pal_channel_info cfg_ch;
     size_t cfg_buffer_size = 0;
+    pa_sample_spec cfg_sample_spec;
     int rc;
 
     /* PAL start used to run on the realtime sink IO thread; keep its timing. */
@@ -551,11 +665,31 @@ static void pa_pal_sink_worker_func(void *userdata) {
          * while busy collapse to the same target, and the last OPEN still
          * needs its own START_DONE or the IO thread never renders again. */
         while (!pal_sdata->worker_quit &&
-               (pal_sdata->worker_blocked || pal_sdata->worker_gen == pal_sdata->worker_applied_gen))
+               (pal_sdata->worker_blocked ||
+                (pal_sdata->worker_gen == pal_sdata->worker_applied_gen && !pal_sdata->write_pending)))
             pa_cond_wait(pal_sdata->worker_cond, pal_sdata->worker_mutex);
 
         if (pal_sdata->worker_quit)
             break;
+
+        if (pal_sdata->worker_gen == pal_sdata->worker_applied_gen && pal_sdata->write_pending) {
+            pa_memchunk wchunk = pal_sdata->write_chunk;
+            uint32_t wgen = pal_sdata->write_gen;
+
+            pa_memchunk_reset(&pal_sdata->write_chunk);
+            pal_sdata->write_pending = false;
+            pal_sdata->worker_busy = true;
+            pa_mutex_unlock(pal_sdata->worker_mutex);
+
+            pa_pal_sink_worker_write(sdata, wgen, &wchunk);
+            if (wchunk.memblock)
+                pa_memblock_unref(wchunk.memblock);
+
+            pa_mutex_lock(pal_sdata->worker_mutex);
+            pal_sdata->worker_busy = false;
+            pa_cond_signal(pal_sdata->worker_cond, 1);
+            continue;
+        }
 
         target = pal_sdata->worker_target;
         gen = pal_sdata->worker_gen;
@@ -565,6 +699,7 @@ static void pa_pal_sink_worker_func(void *userdata) {
             cfg_fmt = pal_sdata->pending_fmt;
             cfg_ch = pal_sdata->pending_ch;
             cfg_buffer_size = pal_sdata->pending_buffer_size;
+            cfg_sample_spec = pal_sdata->pending_sample_spec;
             pal_sdata->pending_cfg = false;
         }
         pal_sdata->worker_busy = true;
@@ -579,6 +714,7 @@ static void pa_pal_sink_worker_func(void *userdata) {
             pal_sdata->stream_attributes->out_media_config.ch_info = cfg_ch;
             pal_sdata->pal_device->config.sample_rate = cfg_rate;
             pal_sdata->buffer_size = cfg_buffer_size;
+            pal_sdata->worker_sample_spec = cfg_sample_spec;
         }
 
         if (target == PA_PAL_SINK_TARGET_OPEN) {
@@ -593,9 +729,12 @@ static void pa_pal_sink_worker_func(void *userdata) {
                 rc = 0;
             }
 
-            if (rc == 0)
+            if (rc == 0) {
+                pal_sdata->bytes_written = 0;
+                pal_sdata->ts_valid = false;
                 pa_asyncmsgq_post(sdata->pa_sdata->thread_mq.inq, PA_MSGOBJECT(sink),
                                   PA_QAL_SINK_MESSAGE_START_DONE, PA_UINT_TO_PTR(gen), 0, NULL, NULL);
+            }
             else {
                 pal_sink_start_failed_msg *msg = pa_xnew0(pal_sink_start_failed_msg, 1);
 
@@ -614,6 +753,17 @@ static void pa_pal_sink_worker_func(void *userdata) {
         pal_sdata->worker_busy = false;
         pa_cond_signal(pal_sdata->worker_cond, 1);
     }
+    pa_mutex_unlock(pal_sdata->worker_mutex);
+}
+
+static void pa_pal_sink_worker_queue_write(pal_sink_data *pal_sdata, pa_memchunk *chunk, uint32_t gen) {
+    pa_mutex_lock(pal_sdata->worker_mutex);
+    if (pal_sdata->write_chunk.memblock)
+        pa_memblock_unref(pal_sdata->write_chunk.memblock);
+    pal_sdata->write_chunk = *chunk;
+    pal_sdata->write_gen = gen;
+    pal_sdata->write_pending = true;
+    pa_cond_signal(pal_sdata->worker_cond, 1);
     pa_mutex_unlock(pal_sdata->worker_mutex);
 }
 
@@ -643,7 +793,7 @@ static void pa_pal_sink_worker_begin_direct_access(pal_sink_data *pal_sdata) {
         return;
 
     pa_mutex_lock(pal_sdata->worker_mutex);
-    while (pal_sdata->worker_blocked || pal_sdata->worker_busy ||
+    while (pal_sdata->worker_blocked || pal_sdata->worker_busy || pal_sdata->write_pending ||
            pal_sdata->worker_gen != pal_sdata->worker_applied_gen)
         pa_cond_wait(pal_sdata->worker_cond, pal_sdata->worker_mutex);
     pal_sdata->worker_blocked = true;
@@ -704,6 +854,11 @@ static void pa_pal_sink_worker_free(pal_sink_data *pal_sdata) {
 
         pa_thread_free(pal_sdata->worker);
         pal_sdata->worker = NULL;
+    }
+
+    if (pal_sdata->write_chunk.memblock) {
+        pa_memblock_unref(pal_sdata->write_chunk.memblock);
+        pa_memchunk_reset(&pal_sdata->write_chunk);
     }
 
     if (pal_sdata->worker_cond) {
@@ -899,9 +1054,11 @@ static int pa_pal_sink_set_state_in_io_thread_cb(pa_sink *s, pa_sink_state_t new
 
         if (PA_SINK_IS_OPENED(new_state) && !PA_SINK_IS_OPENED(s->thread_info.state)) {
             pal_sdata->ready = false;
+            pal_sdata->write_in_flight = false;
             pa_pal_sink_worker_request(pal_sdata, PA_PAL_SINK_TARGET_OPEN, ++pal_sdata->io_gen);
         } else if (new_state == PA_SINK_SUSPENDED) {
             pal_sdata->ready = false;
+            pal_sdata->write_in_flight = false;
             pa_pal_sink_worker_request(pal_sdata, PA_PAL_SINK_TARGET_CLOSED, ++pal_sdata->io_gen);
         }
 
@@ -956,9 +1113,30 @@ static int pa_pal_sink_io_process_msg(pa_msgobject *o, int code, void *data, int
         case PA_QAL_SINK_MESSAGE_START_DONE:
             /* Ignore a start that was superseded by a later suspend/resume. */
             if (PA_PTR_TO_UINT(data) == sdata->pal_sdata->io_gen &&
-                PA_SINK_IS_OPENED(sdata->pa_sdata->sink->thread_info.state))
+                PA_SINK_IS_OPENED(sdata->pa_sdata->sink->thread_info.state)) {
                 sdata->pal_sdata->ready = true;
+                sdata->pal_sdata->write_in_flight = false;
+                sdata->pal_sdata->write_backoff_until = 0;
+                sdata->pal_sdata->io_latency_us = 0;
+                sdata->pal_sdata->io_ts_valid = false;
+            }
             return 0;
+
+        case PA_QAL_SINK_MESSAGE_WRITE_DONE: {
+            pal_sink_write_done *done = data;
+            pal_sink_data *pal_sdata = sdata->pal_sdata;
+
+            if (done->gen != pal_sdata->io_gen)
+                return 0;
+
+            pal_sdata->write_in_flight = false;
+            pal_sdata->io_latency_us = done->latency_us;
+            pal_sdata->io_ts_valid = done->ts_valid;
+            pal_sdata->io_ts_session_time = done->ts_session_time;
+            if (done->rc)
+                pal_sdata->write_backoff_until = pa_rtclock_now() + pal_sdata->sink_latency_us;
+            return 0;
+        }
 
         case PA_QAL_SINK_MESSAGE_START_FAILED: {
             pal_sink_start_failed_msg *msg = data;
@@ -1073,6 +1251,7 @@ static int pa_pal_sink_reconfigure_cb(pa_sink *s, pa_sample_spec *spec, bool pas
             pal_sdata->pending_fmt = fmt;
             pal_sdata->pending_ch = ch;
             pal_sdata->pending_buffer_size = new_buffer_size;
+            pal_sdata->pending_sample_spec = tmp_spec;
             pal_sdata->pending_cfg = true;
             pa_mutex_unlock(pal_sdata->worker_mutex);
 
@@ -1215,14 +1394,19 @@ static int pa_pal_sink_drain_cb(pa_sink *s) {
     if (sdata->pal_sdata->async_start && !sdata->pal_sdata->ready)
         return -1;
 
+    pa_pal_sink_worker_begin_direct_access(sdata->pal_sdata);
     pa_assert(sdata->pal_sdata->stream_handle);
 
-    if (!PA_SINK_IS_OPENED(s->state))
+    if (!PA_SINK_IS_OPENED(s->state)) {
+        pa_pal_sink_worker_end_direct_access(sdata->pal_sdata);
         return rc;
+    }
 
     pa_log_info("Func:%s", __func__);
 
-    return pal_stream_drain(sdata->pal_sdata->stream_handle, PAL_DRAIN_PARTIAL);
+    rc = pal_stream_drain(sdata->pal_sdata->stream_handle, PAL_DRAIN_PARTIAL);
+    pa_pal_sink_worker_end_direct_access(sdata->pal_sdata);
+    return rc;
 }
 
 static int pa_pal_sink_flush_cb(pa_sink *s) {
@@ -1235,17 +1419,22 @@ static int pa_pal_sink_flush_cb(pa_sink *s) {
     if (sdata->pal_sdata->async_start && !sdata->pal_sdata->ready)
         return -1;
 
+    pa_pal_sink_worker_begin_direct_access(sdata->pal_sdata);
     pa_assert(sdata->pal_sdata->stream_handle);
 
-    if (!PA_SINK_IS_OPENED(s->state))
+    if (!PA_SINK_IS_OPENED(s->state)) {
+        pa_pal_sink_worker_end_direct_access(sdata->pal_sdata);
         return rc;
+    }
 
     pa_log_info("Func:%s", __func__);
 
     /* stream should be in paused state during flush */
     pal_stream_pause(sdata->pal_sdata->stream_handle);
 
-    return pal_stream_flush(sdata->pal_sdata->stream_handle);
+    rc = pal_stream_flush(sdata->pal_sdata->stream_handle);
+    pa_pal_sink_worker_end_direct_access(sdata->pal_sdata);
+    return rc;
 }
 
 static void pa_pal_sink_thread_func(void *userdata) {
@@ -1290,6 +1479,19 @@ static void pa_pal_sink_thread_func(void *userdata) {
         if (((!pal_sdata->compressed && PA_SINK_IS_OPENED(pa_sdata->sink->thread_info.state)) ||
              PA_SINK_IS_RUNNING(pa_sdata->sink->thread_info.state)) &&
             (!pal_sdata->async_start || pal_sdata->ready)) {
+            if (pal_sdata->async_write) {
+                if (pal_sdata->write_in_flight) {
+                    /* Wait for WRITE_DONE before queueing another PAL write. */
+                } else if (pa_rtclock_now() < pal_sdata->write_backoff_until) {
+                    pa_rtpoll_set_timer_absolute(pa_sdata->rtpoll, pal_sdata->write_backoff_until);
+                } else {
+                    pa_memchunk wchunk;
+
+                    pa_sink_render_full(pa_sdata->sink, pal_sdata->buffer_size, &wchunk);
+                    pa_pal_sink_worker_queue_write(pal_sdata, &wchunk, pal_sdata->io_gen);
+                    pal_sdata->write_in_flight = true;
+                }
+            } else {
             /* Check if we need to resend previous buffer */
             if (!out_buf.buffer) {
                 if (!pal_sdata->compressed) {
@@ -1344,6 +1546,7 @@ static void pa_pal_sink_thread_func(void *userdata) {
                 pa_memblock_unref(chunk.memblock);
 
                 pa_rtpoll_set_timer_absolute(pa_sdata->rtpoll, pa_rtclock_now());
+            }
             }
         } else if (pa_sdata->sink->thread_info.state == PA_SINK_SUSPENDED) {
             /* if sink is suspended state then reset buffer otherwise it might end up sending incorrect buffer to pal_write */
@@ -1699,6 +1902,7 @@ static int create_pal_sink(pa_pal_sink_config *sink, pa_pal_card_port_device_dat
     }
 
     sdata->pal_sdata->async_start = sink->async_start;
+    sdata->pal_sdata->worker_sample_spec = sink->default_spec;
     /* set_volume_cb calls PAL on the main thread with the stream handle, which
      * would race the worker's open/close. */
     if (sink->async_start && sink->use_hw_volume) {
@@ -1856,7 +2060,9 @@ static int create_pa_sink(pa_module *m, char *sink_name, char *description, pa_i
             pa_pal_sink_worker_free(sdata->pal_sdata);
             sdata->pal_sdata->async_start = false;
         } else {
-            pa_log_info("%s: async-start enabled", sink_name);
+            sdata->pal_sdata->async_write = !sdata->pal_sdata->compressed;
+            pa_log_info("%s: async-start enabled, writes on worker: %s", sink_name,
+                        pa_yes_no(sdata->pal_sdata->async_write));
         }
     }
 
