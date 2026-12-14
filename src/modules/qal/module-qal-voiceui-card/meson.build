@@ -38,6 +38,10 @@ if get_option('enable-cshm')
 extra_flags += ['-DENABLE_CSHM']
 endif
 
+if get_option('enable-ssr-event')
+extra_flags += ['-DENABLE_SSR_EVENT']
+endif
+
 # build shared module
 mod = shared_module(name,
   sources,

@@ -23,6 +23,9 @@
 #include <pulse/sample.h>
 #include <pulsecore/card.h>
 #include <pulsecore/core.h>
+#include <pulsecore/msgobject.h>
+#include <pulsecore/rtpoll.h>
+#include <pulsecore/thread-mq.h>
 
 #include <PalApi.h>
 #include <PalDefs.h>
@@ -82,8 +85,18 @@ typedef struct {
     pa_thread *thread;
     pa_idxset *formats;
     pa_pal_card_avoid_processing_config_id_t avoid_config_processing;
-} pa_source_data;
 
+    /* PAL open/start/read/stop/close run on read_thread, driven by messages, so
+     * neither the source I/O thread nor the main thread waits on PAL. */
+    pa_thread *read_thread;
+    pa_thread_mq read_thread_mq;
+    pa_rtpoll *read_rtpoll;
+    pa_msgobject *read_msg;
+    bool reading; /* read_thread only */
+    pa_usec_t last_post_time;
+    uint32_t io_gen; /* source I/O thread only */
+    uint32_t read_gen; /* read_thread only */
+} pa_source_data;
 typedef struct {
     pal_source_data *pal_sdata;
     pa_source_data *pa_sdata;

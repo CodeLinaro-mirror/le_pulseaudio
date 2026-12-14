@@ -25,6 +25,9 @@
 #include <pulsecore/card.h>
 #include <pulsecore/core.h>
 #include <pulsecore/core-util.h>
+#include <pulsecore/memchunk.h>
+#include <pulsecore/mutex.h>
+#include <pulsecore/thread.h>
 
 #include <PalApi.h>
 #include <PalDefs.h>
@@ -38,6 +41,7 @@ typedef struct {
     int id;
     pal_stream_type_t stream_type;
     bool use_hw_volume;
+    bool async_start;
     pa_sample_spec default_spec;
     pa_encoding_t default_encoding;
     pa_channel_map default_map;
@@ -75,6 +79,50 @@ typedef struct {
     pa_encoding_t encoding;
     bool compressed;
     pal_snd_dec_t *pal_snd_dec;
+
+    /* async-start: PAL open/start and stop/close run on a worker thread so the
+     * sink IO thread (and the PA main loop waiting on SET_STATE) never block on
+     * PAL. Worker fields are guarded by worker_mutex. */
+    bool async_start;
+    pa_thread *worker;
+    pa_mutex *worker_mutex;
+    pa_cond *worker_cond;
+    int worker_target;
+    uint32_t worker_gen;         /* generation of the latest request */
+    uint32_t worker_applied_gen; /* generation the worker last finished */
+    bool worker_busy;
+    bool worker_quit;
+    bool worker_blocked;
+
+    /* Reconfigure (main thread) hands the new stream config to the worker
+     * instead of mutating stream_attributes the worker may be reading. */
+    bool pending_cfg;
+    uint32_t pending_rate;
+    pal_audio_fmt_t pending_fmt;
+    struct pal_channel_info pending_ch;
+    size_t pending_buffer_size;
+    pa_sample_spec pending_sample_spec;
+
+    /* IO-thread only: true once the PAL stream for io_gen has started. */
+    bool ready;
+    uint32_t io_gen;
+
+    pa_sample_spec worker_sample_spec;
+
+    bool async_write;
+    bool write_pending;
+    pa_memchunk write_chunk;
+    uint32_t write_gen;
+    bool ts_valid;
+    uint64_t ts_abs_qtimer;
+    uint64_t ts_session_time;
+    pa_usec_t ts_taken;
+
+    bool write_in_flight;
+    pa_usec_t write_backoff_until;
+    uint64_t io_latency_us;
+    bool io_ts_valid;
+    uint64_t io_ts_session_time;
 } pal_sink_data;
 
 typedef struct {
@@ -108,6 +156,9 @@ typedef enum {
     PA_QAL_SINK_MESSAGE_SSR_RECOVERY,
 #endif
     PA_QAL_SINK_MESSAGE_PREPARE_START,
+    PA_QAL_SINK_MESSAGE_START_DONE,   /* worker -> IO thread */
+    PA_QAL_SINK_MESSAGE_START_FAILED, /* worker -> main thread */
+    PA_QAL_SINK_MESSAGE_WRITE_DONE,
 } pa_qal_sink_msgs_t;
 
 bool pa_pal_sink_is_supported_sample_rate(uint32_t sample_rate);
